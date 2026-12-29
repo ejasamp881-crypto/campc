@@ -21,7 +21,7 @@ jobs:
           #include <stdint.h>
           #include <string>
 
-          MYMOD(net.sgs.camerapc, SGS Camera PC, 1.0, SugusHytam)
+          MYMOD(net.sgs.camerapc, SGS Camera PC, 1.1, SugusHytam)
 
           static float sensX = 1.0f, sensY = 1.0f;
           static int balikY = 0;
@@ -86,16 +86,21 @@ jobs:
               s.b = *(float*)((char*)cam + 0x94);
           }
 
-          #define CAM_FOLLOW(NAMA) \
-              static void (*NAMA##Orig)(void*, const void*, float, float, float, bool) = NULL; \
-              static void NAMA(void* cam, const void* v, float x, float y, float z, bool f) \
-              { static State s = {}; Sebelum(cam, s); NAMA##Orig(cam, v, x, y, z, f); Sesudah(cam, s); }
-          CAM_FOLLOW(Ped)
-          CAM_FOLLOW(Mobil)
-
-          static void (*BidikOrig)(void*, const void*, float, float, float) = NULL;
-          static void Bidik(void* cam, const void* v, float x, float y, float z)
-          { static State s = {}; Sebelum(cam, s); BidikOrig(cam, v, x, y, z); Sesudah(cam, s); }
+          // Satu pintu untuk semua mode kamera: CCam::Process
+          static int kendaraan = 1;
+          static void (*ProsesOrig)(void*) = NULL;
+          static void Proses(void* cam)
+          {
+              static State s = {};
+              static uint16_t modeLalu = 0;
+              uint16_t mode = *(uint16_t*)((char*)cam + 0x0E);
+              // 4 = jalan kaki, 53 = membidik, 18 = kendaraan
+              if(mode != 4 && mode != 53 && !(mode == 18 && kendaraan)) { ProsesOrig(cam); return; }
+              if(mode != modeLalu) { s.cam = NULL; modeLalu = mode; }
+              Sebelum(cam, s);
+              ProsesOrig(cam);
+              Sesudah(cam, s);
+          }
 
           // Input usap bawaan dimatikan selama kamera kita aktif, supaya tidak dobel
           static int (*LihatXOrig)(void*) = NULL;
@@ -113,7 +118,7 @@ jobs:
               FILE* f = fopen(path.c_str(), "r");
               if(!f)
               {
-                  if((f = fopen(path.c_str(), "w"))) { fputs("SENSITIVITAS_X = 1.0\nSENSITIVITAS_Y = 1.0\nBALIK_Y = 0\n", f); fclose(f); }
+                  if((f = fopen(path.c_str(), "w"))) { fputs("SENSITIVITAS_X = 1.0\nSENSITIVITAS_Y = 1.0\nBALIK_Y = 0\nKENDARAAN = 1\n", f); fclose(f); }
                   return;
               }
               char line[128];
@@ -122,6 +127,7 @@ jobs:
                   sscanf(line, "SENSITIVITAS_X = %f", &sensX);
                   sscanf(line, "SENSITIVITAS_Y = %f", &sensY);
                   sscanf(line, "BALIK_Y = %d", &balikY);
+                  sscanf(line, "KENDARAAN = %d", &kendaraan);
               }
               fclose(f);
           }
@@ -134,10 +140,8 @@ jobs:
               if(!game) return;
               GetTouchPos = (V2 (*)(int))aml->GetSym(game, "_ZN15CTouchInterface16GetTouchPositionEi");
               IsTouchDown = (int (*)(int))aml->GetSym(game, "_ZN15CTouchInterface11IsTouchDownEi");
-              uintptr_t f[7] = {
-                  aml->GetSym(game, "_ZN4CCam20Process_FollowPed_SAERK7CVectorfffb"),
-                  aml->GetSym(game, "_ZN4CCam20Process_FollowCar_SAERK7CVectorfffb"),
-                  aml->GetSym(game, "_ZN4CCam17Process_AimWeaponERK7CVectorfff"),
+              uintptr_t f[5] = {
+                  aml->GetSym(game, "_ZN4CCam7ProcessEv"),
                   aml->GetSym(game, "_ZN4CPad19LookAroundLeftRightEv"),
                   aml->GetSym(game, "_ZN4CPad16LookAroundUpDownEv"),
                   aml->GetSym(game, "_ZN4CPad18AimWeaponLeftRightEP4CPedPb"),
@@ -145,13 +149,11 @@ jobs:
               bool ok = GetTouchPos && IsTouchDown;
               for(uintptr_t x : f) ok = ok && x;
               if(!ok) { logger->Error("Fungsi game tidak ketemu"); return; }
-              aml->Hook((void*)f[0], (void*)Ped, (void**)&PedOrig);
-              aml->Hook((void*)f[1], (void*)Mobil, (void**)&MobilOrig);
-              aml->Hook((void*)f[2], (void*)Bidik, (void**)&BidikOrig);
-              aml->Hook((void*)f[3], (void*)LihatX, (void**)&LihatXOrig);
-              aml->Hook((void*)f[4], (void*)LihatY, (void**)&LihatYOrig);
-              aml->Hook((void*)f[5], (void*)BidikX, (void**)&BidikXOrig);
-              aml->Hook((void*)f[6], (void*)BidikY, (void**)&BidikYOrig);
+              aml->Hook((void*)f[0], (void*)Proses, (void**)&ProsesOrig);
+              aml->Hook((void*)f[1], (void*)LihatX, (void**)&LihatXOrig);
+              aml->Hook((void*)f[2], (void*)LihatY, (void**)&LihatYOrig);
+              aml->Hook((void*)f[3], (void*)BidikX, (void**)&BidikXOrig);
+              aml->Hook((void*)f[4], (void*)BidikY, (void**)&BidikYOrig);
               logger->Info("SGS Camera PC aktif");
           }
           CPP
