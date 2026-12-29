@@ -21,7 +21,7 @@ jobs:
           #include <stdint.h>
           #include <string>
 
-          MYMOD(net.sgs.camerapc, SGS Camera PC, 1.1, SugusHytam)
+          MYMOD(net.sgs.camerapc, SGS Camera PC, 1.2, SugusHytam)
 
           static float sensX = 1.0f, sensY = 1.0f;
           static int balikY = 0;
@@ -38,52 +38,73 @@ jobs:
           }
           static uint32_t aktif = 0; // kapan terakhir kamera kita bekerja
 
-          // Gerakan jari pada area "look" (tombol layar tidak termasuk)
+          // Pengaturan sentuhan
+          static float areaKiri = 0.4f; // sentuhan yang MULAI di 40% layar kiri (analog) diabaikan
+          static int cekTombol = 1;
+          static void* rsGlobal = NULL; // +4 = lebar layar
+
+          // Apakah jari ini sedang dipakai tombol/analog game?
+          static bool DipakaiTombol(void** widgets, int id)
+          {
+              if(!widgets || !cekTombol) return false;
+              for(int i = 0; i < 190; ++i)
+                  if(i != 175 && widgets[i] && *(int*)((char*)widgets[i] + 0x78) == id) return true;
+              return false;
+          }
+
           static V2 Geser()
           {
-              static int lastId = -1; static V2 last = {0, 0};
+              static int status[10] = {0}; // 0 = lepas, 1 = boleh, 2 = diabaikan
+              static V2 last[10];
+              static int jari = -1;
               V2 d = {0, 0};
               void** widgets = (void**)(*(uintptr_t*)(aml->GetLib("libGTASA.so") + 0x67947C));
-              void* look = widgets ? widgets[175] : NULL;
-              int id = look ? *(int*)((char*)look + 0x78) : -1;
-              if(id >= 0 && id < 16 && IsTouchDown(id))
+              float lebar = rsGlobal ? (float)*(int*)((char*)rsGlobal + 4) : 0.0f;
+              for(int id = 0; id < 10; ++id)
               {
+                  if(!IsTouchDown(id)) { status[id] = 0; if(jari == id) jari = -1; continue; }
                   V2 p = GetTouchPos(id);
-                  if(id == lastId) { d.x = p.x - last.x; d.y = p.y - last.y; }
-                  last = p; lastId = id;
+                  bool baru = status[id] == 0;
+                  if(baru) status[id] = p.x < lebar * areaKiri ? 2 : 1;
+                  if(DipakaiTombol(widgets, id)) status[id] = 2;
+                  if(status[id] != 1) { if(jari == id) jari = -1; continue; }
+                  if(jari < 0) { jari = id; last[id] = p; }
+                  else if(jari == id) { d.x = p.x - last[id].x; d.y = p.y - last[id].y; last[id] = p; }
               }
-              else lastId = -1;
               return d;
           }
 
-          struct State { void* cam; uint32_t waktu; float a, b; };
+          struct State { void* cam; uint32_t waktu; float a, b, mauA, mauB, setA, setB, tarikA, tarikB; };
 
-          // Sebelum kamera game dihitung: pakai sudut kita, ditambah gerakan jari
+          static float Batas(float v, float m) { return v > m ? m : v < -m ? -m : v; }
+
+          // Sebelum kamera game dihitung: pasang sudut tujuan, dikurangi tarikan game
           static void Sebelum(void* cam, State& s)
           {
               float& alpha = *(float*)((char*)cam + 0x84);
               float& beta  = *(float*)((char*)cam + 0x94);
-              uint32_t now = Ms();
               // lanjutkan sudut terakhir, kecuali game/server memindahkan kamera
-              bool lanjut = s.cam == cam && now - s.waktu < 200 && fabsf(alpha - s.a) < 0.3f && fabsf(beta - s.b) < 0.3f;
-              static float ya = 0, yb = 0;
-              static void* milik = NULL;
-              if(lanjut && milik == &s) { alpha = ya; beta = yb; }
+              bool lanjut = s.cam == cam && Ms() - s.waktu < 200 && fabsf(alpha - s.a) < 0.3f && fabsf(beta - s.b) < 0.3f;
+              if(!lanjut) { s.mauA = alpha; s.mauB = beta; s.tarikA = s.tarikB = 0; }
               V2 d = Geser();
-              beta -= d.x * 0.005f * sensX;
-              alpha -= d.y * 0.004f * sensY * (balikY ? -1.0f : 1.0f);
-              if(alpha > 0.8f) alpha = 0.8f;
-              if(alpha < -1.4f) alpha = -1.4f;
+              s.mauB -= d.x * 0.005f * sensX;
+              s.mauA -= d.y * 0.004f * sensY * (balikY ? -1.0f : 1.0f);
+              if(s.mauA > 0.8f) s.mauA = 0.8f;
+              if(s.mauA < -1.4f) s.mauA = -1.4f;
+              alpha = s.setA = s.mauA - s.tarikA;
+              beta  = s.setB = s.mauB - s.tarikB;
               *(float*)((char*)cam + 0x88) = 0; // matikan kecepatan/luncuran
               *(float*)((char*)cam + 0x98) = 0;
-              ya = alpha; yb = beta; milik = &s;
-              aktif = now;
+              aktif = Ms();
           }
           static void Sesudah(void* cam, State& s)
           {
               s.cam = cam; s.waktu = Ms();
               s.a = *(float*)((char*)cam + 0x84);
               s.b = *(float*)((char*)cam + 0x94);
+              float ta = s.a - s.setA, tb = s.b - s.setB;
+              s.tarikA = fabsf(ta) < 0.3f ? Batas(ta, 0.25f) : 0;
+              s.tarikB = fabsf(tb) < 0.3f ? Batas(tb, 0.25f) : 0;
           }
 
           // Satu pintu untuk semua mode kamera: CCam::Process
@@ -118,7 +139,7 @@ jobs:
               FILE* f = fopen(path.c_str(), "r");
               if(!f)
               {
-                  if((f = fopen(path.c_str(), "w"))) { fputs("SENSITIVITAS_X = 1.0\nSENSITIVITAS_Y = 1.0\nBALIK_Y = 0\nKENDARAAN = 1\n", f); fclose(f); }
+                  if((f = fopen(path.c_str(), "w"))) { fputs("SENSITIVITAS_X = 1.0\nSENSITIVITAS_Y = 1.0\nBALIK_Y = 0\nKENDARAAN = 1\nAREA_KIRI = 0.4\nCEK_TOMBOL = 1\n", f); fclose(f); }
                   return;
               }
               char line[128];
@@ -128,6 +149,8 @@ jobs:
                   sscanf(line, "SENSITIVITAS_Y = %f", &sensY);
                   sscanf(line, "BALIK_Y = %d", &balikY);
                   sscanf(line, "KENDARAAN = %d", &kendaraan);
+                  sscanf(line, "AREA_KIRI = %f", &areaKiri);
+                  sscanf(line, "CEK_TOMBOL = %d", &cekTombol);
               }
               fclose(f);
           }
@@ -138,6 +161,7 @@ jobs:
               BacaConfig();
               game = aml->GetLibHandle("libGTASA.so");
               if(!game) return;
+              rsGlobal = (void*)aml->GetSym(game, "RsGlobal");
               GetTouchPos = (V2 (*)(int))aml->GetSym(game, "_ZN15CTouchInterface16GetTouchPositionEi");
               IsTouchDown = (int (*)(int))aml->GetSym(game, "_ZN15CTouchInterface11IsTouchDownEi");
               uintptr_t f[5] = {
