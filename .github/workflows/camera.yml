@@ -1,0 +1,169 @@
+name: Build Camera PC
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil SDK AML
+        run: |
+          git clone https://github.com/RusJJ/AndroidModLoader aml
+          git -C aml checkout 69451dcf99c00b25a666e40cebf990551bb6d145
+
+      - name: Tulis kode plugin
+        run: |
+          cat > aml/plugin.cpp <<'CPP'
+          #include <mod/amlmod.h>
+          #include <mod/logger.h>
+          #include <math.h>
+          #include <time.h>
+          #include <string.h>
+          #include <stdint.h>
+          #include <string>
+
+          MYMOD(net.sgs.camerapc, SGS Camera PC, 1.0, SugusHytam)
+
+          static float sensX = 1.0f, sensY = 1.0f;
+          static int balikY = 0;
+
+          struct V2 { float x, y; };
+          static V2 (*GetTouchPos)(int) = NULL;
+          static int (*IsTouchDown)(int) = NULL;
+          static void* game = NULL;
+
+          static uint32_t Ms()
+          {
+              timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+              return t.tv_sec * 1000u + t.tv_nsec / 1000000u;
+          }
+          static uint32_t aktif = 0; // kapan terakhir kamera kita bekerja
+
+          // Gerakan jari pada area "look" (tombol layar tidak termasuk)
+          static V2 Geser()
+          {
+              static int lastId = -1; static V2 last = {0, 0};
+              V2 d = {0, 0};
+              void** widgets = (void**)(*(uintptr_t*)(aml->GetLib("libGTASA.so") + 0x67947C));
+              void* look = widgets ? widgets[175] : NULL;
+              int id = look ? *(int*)((char*)look + 0x78) : -1;
+              if(id >= 0 && id < 16 && IsTouchDown(id))
+              {
+                  V2 p = GetTouchPos(id);
+                  if(id == lastId) { d.x = p.x - last.x; d.y = p.y - last.y; }
+                  last = p; lastId = id;
+              }
+              else lastId = -1;
+              return d;
+          }
+
+          struct State { void* cam; uint32_t waktu; float a, b; };
+
+          // Sebelum kamera game dihitung: pakai sudut kita, ditambah gerakan jari
+          static void Sebelum(void* cam, State& s)
+          {
+              float& alpha = *(float*)((char*)cam + 0x84);
+              float& beta  = *(float*)((char*)cam + 0x94);
+              uint32_t now = Ms();
+              // lanjutkan sudut terakhir, kecuali game/server memindahkan kamera
+              bool lanjut = s.cam == cam && now - s.waktu < 200 && fabsf(alpha - s.a) < 0.3f && fabsf(beta - s.b) < 0.3f;
+              static float ya = 0, yb = 0;
+              static void* milik = NULL;
+              if(lanjut && milik == &s) { alpha = ya; beta = yb; }
+              V2 d = Geser();
+              beta -= d.x * 0.005f * sensX;
+              alpha -= d.y * 0.004f * sensY * (balikY ? -1.0f : 1.0f);
+              if(alpha > 0.8f) alpha = 0.8f;
+              if(alpha < -1.4f) alpha = -1.4f;
+              *(float*)((char*)cam + 0x88) = 0; // matikan kecepatan/luncuran
+              *(float*)((char*)cam + 0x98) = 0;
+              ya = alpha; yb = beta; milik = &s;
+              aktif = now;
+          }
+          static void Sesudah(void* cam, State& s)
+          {
+              s.cam = cam; s.waktu = Ms();
+              s.a = *(float*)((char*)cam + 0x84);
+              s.b = *(float*)((char*)cam + 0x94);
+          }
+
+          #define CAM_FOLLOW(NAMA) \
+              static void (*NAMA##Orig)(void*, const void*, float, float, float, bool) = NULL; \
+              static void NAMA(void* cam, const void* v, float x, float y, float z, bool f) \
+              { static State s = {}; Sebelum(cam, s); NAMA##Orig(cam, v, x, y, z, f); Sesudah(cam, s); }
+          CAM_FOLLOW(Ped)
+          CAM_FOLLOW(Mobil)
+
+          static void (*BidikOrig)(void*, const void*, float, float, float) = NULL;
+          static void Bidik(void* cam, const void* v, float x, float y, float z)
+          { static State s = {}; Sebelum(cam, s); BidikOrig(cam, v, x, y, z); Sesudah(cam, s); }
+
+          // Input usap bawaan dimatikan selama kamera kita aktif, supaya tidak dobel
+          static int (*LihatXOrig)(void*) = NULL;
+          static int LihatX(void* pad) { return Ms() - aktif < 100 ? 0 : LihatXOrig(pad); }
+          static int (*LihatYOrig)(void*) = NULL;
+          static int LihatY(void* pad) { return Ms() - aktif < 100 ? 0 : LihatYOrig(pad); }
+          static int (*BidikXOrig)(void*, void*, bool*) = NULL;
+          static int BidikX(void* pad, void* ped, bool* b) { return Ms() - aktif < 100 ? 0 : BidikXOrig(pad, ped, b); }
+          static int (*BidikYOrig)(void*, void*, bool*) = NULL;
+          static int BidikY(void* pad, void* ped, bool* b) { return Ms() - aktif < 100 ? 0 : BidikYOrig(pad, ped, b); }
+
+          static void BacaConfig()
+          {
+              std::string path = std::string(aml->GetAndroidDataPath()) + "/SGSCameraPC.ini";
+              FILE* f = fopen(path.c_str(), "r");
+              if(!f)
+              {
+                  if((f = fopen(path.c_str(), "w"))) { fputs("SENSITIVITAS_X = 1.0\nSENSITIVITAS_Y = 1.0\nBALIK_Y = 0\n", f); fclose(f); }
+                  return;
+              }
+              char line[128];
+              while(fgets(line, sizeof(line), f))
+              {
+                  sscanf(line, "SENSITIVITAS_X = %f", &sensX);
+                  sscanf(line, "SENSITIVITAS_Y = %f", &sensY);
+                  sscanf(line, "BALIK_Y = %d", &balikY);
+              }
+              fclose(f);
+          }
+
+          ON_MOD_LOAD()
+          {
+              logger->SetTag("SGSCameraPC");
+              BacaConfig();
+              game = aml->GetLibHandle("libGTASA.so");
+              if(!game) return;
+              GetTouchPos = (V2 (*)(int))aml->GetSym(game, "_ZN15CTouchInterface16GetTouchPositionEi");
+              IsTouchDown = (int (*)(int))aml->GetSym(game, "_ZN15CTouchInterface11IsTouchDownEi");
+              uintptr_t f[7] = {
+                  aml->GetSym(game, "_ZN4CCam20Process_FollowPed_SAERK7CVectorfffb"),
+                  aml->GetSym(game, "_ZN4CCam20Process_FollowCar_SAERK7CVectorfffb"),
+                  aml->GetSym(game, "_ZN4CCam17Process_AimWeaponERK7CVectorfff"),
+                  aml->GetSym(game, "_ZN4CPad19LookAroundLeftRightEv"),
+                  aml->GetSym(game, "_ZN4CPad16LookAroundUpDownEv"),
+                  aml->GetSym(game, "_ZN4CPad18AimWeaponLeftRightEP4CPedPb"),
+                  aml->GetSym(game, "_ZN4CPad15AimWeaponUpDownEP4CPedPb") };
+              bool ok = GetTouchPos && IsTouchDown;
+              for(uintptr_t x : f) ok = ok && x;
+              if(!ok) { logger->Error("Fungsi game tidak ketemu"); return; }
+              aml->Hook((void*)f[0], (void*)Ped, (void**)&PedOrig);
+              aml->Hook((void*)f[1], (void*)Mobil, (void**)&MobilOrig);
+              aml->Hook((void*)f[2], (void*)Bidik, (void**)&BidikOrig);
+              aml->Hook((void*)f[3], (void*)LihatX, (void**)&LihatXOrig);
+              aml->Hook((void*)f[4], (void*)LihatY, (void**)&LihatYOrig);
+              aml->Hook((void*)f[5], (void*)BidikX, (void**)&BidikXOrig);
+              aml->Hook((void*)f[6], (void*)BidikY, (void**)&BidikYOrig);
+              logger->Info("SGS Camera PC aktif");
+          }
+          CPP
+
+      - name: Compile 32-bit
+        run: |
+          cd aml
+          CXX=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi21-clang++
+          $CXX -shared -fPIC -O2 -std=c++17 -mfloat-abi=softfp -static-libstdc++ -I. \
+            plugin.cpp mod/logger.cpp -llog -ldl -o libSGSCameraPC.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SGSCameraPC
+          path: aml/libSGSCameraPC.so
